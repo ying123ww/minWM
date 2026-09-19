@@ -44,19 +44,36 @@ class Wan21TextEncoder(torch.nn.Module):
         self.text_len = text_len
         torch_dtype = resolve_dtype(dtype)
 
+        # A frozen encoder never needs its weights to exist twice, and umt5-xxl is
+        # ~21 GiB in fp32: built on the CPU it is randomly initialized in fp32,
+        # cast to bf16, and then overwritten by a checkpoint that torch.load has
+        # already read into private memory - per rank, which is what the 8-rank
+        # startup peak was made of. Instead, build the structure on the meta device
+        # (parameters with no storage at all) and let the checkpoint's own tensors
+        # *become* the parameters: mmap=True maps the file instead of reading it,
+        # and assign=True moves those tensors into the module instead of copying
+        # them, so a rank is charged for the pages it touches and nothing else.
+        state_dict = torch.load(checkpoint_path, map_location="cpu", mmap=True, weights_only=True)
+        floats = [t for t in state_dict.values() if t.is_floating_point()]
+        if any(t.dtype != torch_dtype for t in floats):
+            # assign=True takes the dtype from the checkpoint, so a mismatch would
+            # silently ignore the requested one; cast explicitly (this is the only
+            # case that still materializes the weights). Non-float tensors, if a
+            # checkpoint carries any, are left alone.
+            state_dict = {
+                k: t.to(torch_dtype) if t.is_floating_point() else t for k, t in state_dict.items()
+            }
         self.text_encoder = (
             umt5_xxl(
                 encoder_only=True,
                 return_tokenizer=False,
                 dtype=torch_dtype,
-                device=torch.device("cpu"),
+                device=torch.device("meta"),
             )
             .eval()
             .requires_grad_(False)
         )
-        self.text_encoder.load_state_dict(
-            torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-        )
+        self.text_encoder.load_state_dict(state_dict, assign=True)
         self.tokenizer = HuggingfaceTokenizer(
             name=tokenizer_path, seq_len=text_len, clean="whitespace"
         )
