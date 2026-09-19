@@ -11,6 +11,7 @@ from minwm.distributed.parallel_dims import get_parallel_state
 from minwm.modeling.wan21.layers.norm import WanLayerNorm
 
 from .attention import WAN_CROSSATTENTION_CLASSES, WanSelfAttention
+from .flex_config import kernel_options as flex_kernel_options
 
 __all__ = ["WanAttentionBlock", "CausalWanSelfAttention", "CausalWanAttentionBlock"]
 
@@ -34,6 +35,19 @@ def _get_flex_attention():
 
         _COMPILED_FLEX = torch.compile(flex_attention, dynamic=False)
     return _COMPILED_FLEX
+
+
+def _flex_extra_kwargs() -> dict:
+    """Extra kwargs for the compiled flex call; ``{}`` in the default config.
+
+    Empty unless the *effective* compute tile differs from torch's upstream
+    heuristic ``(128, 64)`` — i.e. unless ``MINWM_FLEX_KERNEL_BLOCK`` asked for
+    something else, or ``MINWM_FLEX_BLOCK_SIZE`` capped the derived tile below
+    it. Passing nothing in the default case keeps the compiled graph identical
+    to the pre-knob one (see ``flex_config``).
+    """
+    options = flex_kernel_options()
+    return {"kernel_options": options} if options else {}
 
 
 class WanAttentionBlock(nn.Module):
@@ -183,6 +197,7 @@ class CausalWanSelfAttention(nn.Module):
             Tensor: attention output, shape ``[B, L, C]``.
         """
         _flex = _get_flex_attention()
+        _flex_extra = _flex_extra_kwargs()
 
         from minwm.modeling.wan21.layers.rope import causal_rope_apply, rope_apply
 
@@ -298,6 +313,7 @@ class CausalWanSelfAttention(nn.Module):
                     _pad(roped_k).transpose(2, 1),
                     _pad(v).transpose(2, 1),
                     block_mask=block_mask,
+                    **_flex_extra,
                 )
                 x = (x[:, :, : q.shape[1]] if pad else x).transpose(2, 1)
 
@@ -307,6 +323,7 @@ class CausalWanSelfAttention(nn.Module):
                         _pad(k_p).transpose(2, 1),
                         _pad(v_p).transpose(2, 1),
                         block_mask=block_mask,
+                        **_flex_extra,
                     )
                     x_prope = (x_prope[:, :, : q_p.shape[1]] if pad else x_prope).transpose(2, 1)
 

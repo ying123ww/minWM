@@ -22,6 +22,7 @@ from minwm.modeling.wan21.layers.norm import WanLayerNorm
 from minwm.modeling.wan21.layers.rope import rope_params, sinusoidal_embedding_1d
 
 from .blocks import CausalWanAttentionBlock
+from .flex_config import sparse_block_size
 from .model import MLPProj
 
 __all__ = ["CausalHead", "CausalWan21Model", "is_causal_block"]
@@ -237,6 +238,7 @@ class CausalWan21Model(ModelMixin, ConfigMixin):
             H=None,
             Q_LEN=total_length + padded_length,
             KV_LEN=total_length + padded_length,
+            BLOCK_SIZE=sparse_block_size(),
             _compile=False,
             device=device,
         )
@@ -319,6 +321,7 @@ class CausalWan21Model(ModelMixin, ConfigMixin):
             H=None,
             Q_LEN=total_length + padded_length,
             KV_LEN=total_length + padded_length,
+            BLOCK_SIZE=sparse_block_size(),
             # Build the block mask under torch.compile: eager construction
             # materializes the full dense S×S index grid (int64) before
             # compressing to blocks — ~29 GiB at the doubled 20-frame
@@ -377,6 +380,7 @@ class CausalWan21Model(ModelMixin, ConfigMixin):
             H=None,
             Q_LEN=total_length + padded_length,
             KV_LEN=total_length + padded_length,
+            BLOCK_SIZE=sparse_block_size(),
             _compile=False,
             device=device,
         )
