@@ -12,12 +12,22 @@ from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from torch.nn.attention.flex_attention import BlockMask
 from diffusers.models.modeling_utils import ModelMixin
+from torch.utils.checkpoint import (
+    CheckpointPolicy,
+    create_selective_checkpoint_contexts,
+)
+from contextlib import contextmanager
 import torch.nn as nn
 import torch.nn.functional as F
 import torch
 import math
 import os
 import torch.distributed as dist
+
+try:
+    import flash_attn
+except ModuleNotFoundError:
+    flash_attn = None
 
 try:
     from wan.configs.causal_wan_config import CausalWanConfig
@@ -30,6 +40,21 @@ try:
 except ImportError as _e:
     _HAS_CLEANCODE_INFRA = False
     _CLEANCODE_IMPORT_ERROR = _e
+
+
+_PROFILE_STAGE1_NVTX = os.environ.get("MINWM_PROFILE_STAGE1_NVTX") == "1"
+
+
+@contextmanager
+def _stage1_nvtx_range(name):
+    if not _PROFILE_STAGE1_NVTX:
+        yield
+        return
+    torch.cuda.nvtx.range_push(name)
+    try:
+        yield
+    finally:
+        torch.cuda.nvtx.range_pop()
 
 
 def _require_cleancode_infra(context: str = ""):
@@ -60,9 +85,142 @@ def _require_cleancode_infra(context: str = ""):
 flex_attention = torch.compile(
     flex_attention,
     dynamic=False,
-    mode="default"
+    mode="max-autotune-no-cudagraphs",
 )
 
+
+def _selective_flash_checkpoint_policy(ctx, op, *args, **kwargs):
+    """Cache long self-attention only; recompute short cross-attention."""
+    flash_forward = torch.ops.flash_attn._flash_attn_varlen_forward.default
+    if op is flash_forward:
+        max_seqlen_k = int(args[6])
+        if max_seqlen_k >= 4096:
+            return CheckpointPolicy.MUST_SAVE
+    return CheckpointPolicy.PREFER_RECOMPUTE
+
+
+def _create_selective_flash_checkpoint_contexts():
+    return create_selective_checkpoint_contexts(
+        _selective_flash_checkpoint_policy
+    )
+
+
+def packed_teacher_forcing_flash_attention(
+    q,
+    k,
+    v,
+    *,
+    num_blocks,
+    block_tokens,
+    deterministic=False,
+    profile_prefix="stage1/packed",
+):
+    """Exact FlashAttention-varlen form of the Stage 1 teacher-forcing mask."""
+    if flash_attn is None:
+        raise RuntimeError(
+            "packed teacher-forcing attention requires FlashAttention 2"
+        )
+
+    clean_tokens = num_blocks * block_tokens
+    with _stage1_nvtx_range(f"{profile_prefix}/segment_build"):
+        q_segments = []
+        k_segments = []
+        v_segments = []
+        sequence_lengths = []
+        for batch_index in range(q.shape[0]):
+            for block_index in range(num_blocks):
+                start = block_index * block_tokens
+                end = start + block_tokens
+                noisy_start = clean_tokens + start
+                noisy_end = noisy_start + block_tokens
+
+                q_segments.extend(
+                    [
+                        q[batch_index, start:end],
+                        q[batch_index, noisy_start:noisy_end],
+                    ]
+                )
+                k_segments.extend(
+                    [
+                        k[batch_index, :end],
+                        torch.cat(
+                            [
+                                k[batch_index, :start],
+                                k[batch_index, noisy_start:noisy_end],
+                            ],
+                            dim=0,
+                        ),
+                    ]
+                )
+                v_segments.extend(
+                    [
+                        v[batch_index, :end],
+                        torch.cat(
+                            [
+                                v[batch_index, :start],
+                                v[batch_index, noisy_start:noisy_end],
+                            ],
+                            dim=0,
+                        ),
+                    ]
+                )
+                sequence_lengths.extend([end, end])
+
+    with _stage1_nvtx_range(f"{profile_prefix}/pack_q"):
+        packed_q = torch.cat(q_segments, dim=0)
+    with _stage1_nvtx_range(f"{profile_prefix}/pack_k"):
+        packed_k = torch.cat(k_segments, dim=0)
+    with _stage1_nvtx_range(f"{profile_prefix}/pack_v"):
+        packed_v = torch.cat(v_segments, dim=0)
+    with _stage1_nvtx_range(f"{profile_prefix}/metadata"):
+        sequence_count = 2 * num_blocks * q.shape[0]
+        q_lengths = torch.full(
+            (sequence_count,),
+            block_tokens,
+            dtype=torch.int32,
+            device=q.device,
+        )
+        k_lengths = torch.tensor(
+            sequence_lengths, dtype=torch.int32, device=q.device
+        )
+        cu_q = torch.cat([q_lengths.new_zeros(1), q_lengths]).cumsum(
+            0, dtype=torch.int32
+        )
+        cu_k = torch.cat([k_lengths.new_zeros(1), k_lengths]).cumsum(
+            0, dtype=torch.int32
+        )
+    with _stage1_nvtx_range(f"{profile_prefix}/flash_attention"):
+        packed_output = flash_attn.flash_attn_varlen_func(
+            q=packed_q,
+            k=packed_k,
+            v=packed_v,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=block_tokens,
+            max_seqlen_k=clean_tokens,
+            dropout_p=0.0,
+            softmax_scale=1.0 / math.sqrt(q.shape[-1]),
+            causal=False,
+            deterministic=deterministic,
+        )
+
+    with _stage1_nvtx_range(f"{profile_prefix}/unpack_output"):
+        output_segments = packed_output.split(block_tokens, dim=0)
+        batch_outputs = []
+        segments_per_batch = 2 * num_blocks
+        for batch_index in range(q.shape[0]):
+            segments = output_segments[
+                batch_index * segments_per_batch:
+                (batch_index + 1) * segments_per_batch
+            ]
+            batch_outputs.append(
+                torch.cat(
+                    [torch.cat(segments[0::2], dim=0),
+                     torch.cat(segments[1::2], dim=0)],
+                    dim=0,
+                )
+            )
+        return torch.stack(batch_outputs, dim=0)
 
 
 def causal_rope_apply(x, grid_sizes, freqs, start_frame=0):
@@ -115,6 +273,8 @@ class CausalWanSelfAttention(nn.Module):
         self.qk_norm = qk_norm
         self.eps = eps
         self.max_attention_size = 31200 if local_attn_size == -1 else local_attn_size * 1560
+        self.packed_tf_flash_attention = False
+        self.num_frame_per_block = 1
 
         # layers
         self.q = nn.Linear(dim, dim)
@@ -160,23 +320,25 @@ class CausalWanSelfAttention(nn.Module):
             v = self.v(x).view(b, s, n, d)
             return q, k, v
 
-        q, k, v = qkv_fn(x)
+        with _stage1_nvtx_range("stage1/qkv_projection"):
+            q, k, v = qkv_fn(x)
 
         # PRoPE: apply BEFORE SP all-to-all so viewmats/Ks and q/k/v have matching lengths
         prope_enabled = (viewmats is not None) and hasattr(self, 'prope_o') and \
                         (kv_cache is None or prope_kv_cache is not None)
         if prope_enabled:
             from .prope import prope_qkv
-            q_p, k_p, v_p, apply_fn_o = prope_qkv(
-                q.permute(0, 2, 1, 3),
-                k.permute(0, 2, 1, 3),
-                v.permute(0, 2, 1, 3),
-                viewmats=viewmats,
-                Ks=Ks,
-            )
-            q_p = q_p.permute(0, 2, 1, 3)
-            k_p = k_p.permute(0, 2, 1, 3)
-            v_p = v_p.permute(0, 2, 1, 3)
+            with _stage1_nvtx_range("stage1/prope_qkv"):
+                q_p, k_p, v_p, apply_fn_o = prope_qkv(
+                    q.permute(0, 2, 1, 3),
+                    k.permute(0, 2, 1, 3),
+                    v.permute(0, 2, 1, 3),
+                    viewmats=viewmats,
+                    Ks=Ks,
+                )
+                q_p = q_p.permute(0, 2, 1, 3)
+                k_p = k_p.permute(0, 2, 1, 3)
+                v_p = v_p.permute(0, 2, 1, 3)
 
         # SP: scatter heads, gather sequence for attention
         if _HAS_CLEANCODE_INFRA:
@@ -246,67 +408,102 @@ class CausalWanSelfAttention(nn.Module):
                             k_p = _strip_sp_pad(k_p)
                             v_p = _strip_sp_pad(v_p)
 
-                q_chunk = torch.chunk(q, 2, dim=1)
-                k_chunk = torch.chunk(k, 2, dim=1)
-                roped_query = []
-                roped_key = []
-                # rope should be same for clean and noisy parts
-                for ii in range(2):
-                    rq = rope_apply(q_chunk[ii], grid_sizes, freqs).type_as(v)
-                    rk = rope_apply(k_chunk[ii], grid_sizes, freqs).type_as(v)
-                    roped_query.append(rq)
-                    roped_key.append(rk)
+                with _stage1_nvtx_range("stage1/standard_rope"):
+                    q_chunk = torch.chunk(q, 2, dim=1)
+                    k_chunk = torch.chunk(k, 2, dim=1)
+                    roped_query = []
+                    roped_key = []
+                    # rope should be same for clean and noisy parts
+                    for ii in range(2):
+                        rq = rope_apply(
+                            q_chunk[ii], grid_sizes, freqs
+                        ).type_as(v)
+                        rk = rope_apply(
+                            k_chunk[ii], grid_sizes, freqs
+                        ).type_as(v)
+                        roped_query.append(rq)
+                        roped_key.append(rk)
 
-                roped_query = torch.cat(roped_query, dim=1)
-                roped_key = torch.cat(roped_key, dim=1)
+                    roped_query = torch.cat(roped_query, dim=1)
+                    roped_key = torch.cat(roped_key, dim=1)
 
-                padded_length = math.ceil(q.shape[1] / 128) * 128 - q.shape[1]
-                padded_roped_query = torch.cat(
-                    [roped_query,
-                     torch.zeros([q.shape[0], padded_length, q.shape[2], q.shape[3]],
-                                 device=q.device, dtype=v.dtype)],
-                    dim=1
-                )
+                if self.packed_tf_flash_attention:
+                    frame_tokens = math.prod(grid_sizes[0][1:]).item()
+                    block_tokens = self.num_frame_per_block * frame_tokens
+                    clean_tokens = seq_lens[0].item()
+                    if clean_tokens % block_tokens:
+                        raise ValueError(
+                            f"clean_tokens={clean_tokens} must be divisible by "
+                            f"block_tokens={block_tokens}"
+                        )
+                    num_blocks = clean_tokens // block_tokens
+                    x = packed_teacher_forcing_flash_attention(
+                        roped_query,
+                        roped_key,
+                        v,
+                        num_blocks=num_blocks,
+                        block_tokens=block_tokens,
+                        profile_prefix="stage1/standard",
+                    )
+                    padded_length = 0
+                else:
+                    padded_length = math.ceil(q.shape[1] / 128) * 128 - q.shape[1]
+                    padded_roped_query = torch.cat(
+                        [roped_query,
+                         torch.zeros([q.shape[0], padded_length, q.shape[2], q.shape[3]],
+                                     device=q.device, dtype=v.dtype)],
+                        dim=1
+                    )
 
-                padded_roped_key = torch.cat(
-                    [roped_key, torch.zeros([k.shape[0], padded_length, k.shape[2], k.shape[3]],
-                                            device=k.device, dtype=v.dtype)],
-                    dim=1
-                )
+                    padded_roped_key = torch.cat(
+                        [roped_key, torch.zeros([k.shape[0], padded_length, k.shape[2], k.shape[3]],
+                                                device=k.device, dtype=v.dtype)],
+                        dim=1
+                    )
 
-                padded_v = torch.cat(
-                    [v, torch.zeros([v.shape[0], padded_length, v.shape[2], v.shape[3]],
-                                    device=v.device, dtype=v.dtype)],
-                    dim=1
-                )
+                    padded_v = torch.cat(
+                        [v, torch.zeros([v.shape[0], padded_length, v.shape[2], v.shape[3]],
+                                        device=v.device, dtype=v.dtype)],
+                        dim=1
+                    )
 
-                x = flex_attention(
-                    query=padded_roped_query.transpose(2, 1),
-                    key=padded_roped_key.transpose(2, 1),
-                    value=padded_v.transpose(2, 1),
-                    block_mask=block_mask
-                )
-                x = x[:, :, :q.shape[1]].transpose(2, 1) if padded_length > 0 else x.transpose(2, 1)
+                    x = flex_attention(
+                        query=padded_roped_query.transpose(2, 1),
+                        key=padded_roped_key.transpose(2, 1),
+                        value=padded_v.transpose(2, 1),
+                        block_mask=block_mask
+                    )
+                    x = x[:, :, :q.shape[1]].transpose(2, 1) if padded_length > 0 else x.transpose(2, 1)
 
                 # PRoPE attention path (TF mode)
                 if prope_enabled:
-                    padded_length_p = padded_length
-                    if padded_length_p > 0:
-                        pad_zeros_p = torch.zeros([q_p.shape[0], padded_length_p, q_p.shape[2], q_p.shape[3]],
-                                                  device=q_p.device, dtype=q_p.dtype)
-                        padded_q_p = torch.cat([q_p, pad_zeros_p], dim=1)
-                        padded_k_p = torch.cat([k_p, pad_zeros_p], dim=1)
-                        padded_v_p = torch.cat([v_p, pad_zeros_p], dim=1)
+                    if self.packed_tf_flash_attention:
+                        x_prope = packed_teacher_forcing_flash_attention(
+                            q_p,
+                            k_p,
+                            v_p,
+                            num_blocks=num_blocks,
+                            block_tokens=block_tokens,
+                            profile_prefix="stage1/prope",
+                        )
                     else:
-                        padded_q_p, padded_k_p, padded_v_p = q_p, k_p, v_p
+                        padded_length_p = padded_length
+                        if padded_length_p > 0:
+                            pad_zeros_p = torch.zeros([q_p.shape[0], padded_length_p, q_p.shape[2], q_p.shape[3]],
+                                                      device=q_p.device, dtype=q_p.dtype)
+                            padded_q_p = torch.cat([q_p, pad_zeros_p], dim=1)
+                            padded_k_p = torch.cat([k_p, pad_zeros_p], dim=1)
+                            padded_v_p = torch.cat([v_p, pad_zeros_p], dim=1)
+                        else:
+                            padded_q_p, padded_k_p, padded_v_p = q_p, k_p, v_p
 
-                    x_prope = flex_attention(
-                        query=padded_q_p.transpose(2, 1),
-                        key=padded_k_p.transpose(2, 1),
-                        value=padded_v_p.transpose(2, 1),
-                        block_mask=block_mask
-                    )
-                    x_prope = x_prope[:, :, :q_p.shape[1]].transpose(2, 1) if padded_length_p > 0 else x_prope.transpose(2, 1)
+                        x_prope = flex_attention(
+                            query=padded_q_p.transpose(2, 1),
+                            key=padded_k_p.transpose(2, 1),
+                            value=padded_v_p.transpose(2, 1),
+                            block_mask=block_mask
+                        )
+                        x_prope = x_prope[:, :, :q_p.shape[1]].transpose(2, 1) if padded_length_p > 0 else x_prope.transpose(2, 1)
 
                 # Restore SP padding after attention so reverse reorder works
                 if sp_enabled and sp_pad_per_half > 0:
@@ -421,15 +618,21 @@ class CausalWanSelfAttention(nn.Module):
                 x_prope = sequence_model_parallel_all_to_all_4D(x_prope, scatter_dim=1, gather_dim=2)
 
         # output
-        x = x.flatten(2)
-        x = self.o(x)
+        with _stage1_nvtx_range("stage1/output_projection"):
+            x = x.flatten(2)
+            x = self.o(x)
 
         # PRoPE output path: fuse with zero-init projection
         if prope_enabled:
             # apply_fn_o correction: [B, L, H, D] → [B, H, L, D] → correct → [B, L, H, D]
-            x_prope = apply_fn_o(x_prope.permute(0, 2, 1, 3)).permute(0, 2, 1, 3)
-            x_prope = self.prope_o(x_prope.flatten(2))
-            x = x + x_prope
+            with _stage1_nvtx_range("stage1/prope_output_correction"):
+                x_prope = apply_fn_o(
+                    x_prope.permute(0, 2, 1, 3)
+                ).permute(0, 2, 1, 3)
+            with _stage1_nvtx_range("stage1/prope_output_projection"):
+                x_prope = self.prope_o(x_prope.flatten(2))
+            with _stage1_nvtx_range("stage1/attention_output_add"):
+                x = x + x_prope
 
         return x
 
@@ -509,20 +712,24 @@ class CausalWanAttentionBlock(nn.Module):
 
         if token_level_e:
             # SP token-level: e[i] is [B, L, 1, C], squeeze to [B, L, C]
-            y = self.self_attn(
-                self.norm1(x) * (1 + e[1].squeeze(2)) + e[0].squeeze(2),
-                seq_lens, grid_sizes,
-                freqs, block_mask, kv_cache, current_start, cache_start,
-                viewmats=viewmats, Ks=Ks, prope_kv_cache=prope_kv_cache)
+            with _stage1_nvtx_range("stage1/block_self_attention"):
+                y = self.self_attn(
+                    self.norm1(x) * (1 + e[1].squeeze(2)) + e[0].squeeze(2),
+                    seq_lens, grid_sizes,
+                    freqs, block_mask, kv_cache, current_start, cache_start,
+                    viewmats=viewmats, Ks=Ks, prope_kv_cache=prope_kv_cache)
             x = x + y * e[2].squeeze(2)
 
             # cross-attention & ffn function
             def cross_attn_ffn(x, context, context_lens, e, crossattn_cache=None):
-                x = x + self.cross_attn(self.norm3(x), context,
-                                        context_lens, crossattn_cache=crossattn_cache)
-                y = self.ffn(
-                    self.norm2(x) * (1 + e[4].squeeze(2)) + e[3].squeeze(2)
-                )
+                with _stage1_nvtx_range("stage1/block_cross_attention"):
+                    x = x + self.cross_attn(
+                        self.norm3(x), context,
+                        context_lens, crossattn_cache=crossattn_cache)
+                with _stage1_nvtx_range("stage1/block_ffn"):
+                    y = self.ffn(
+                        self.norm2(x) * (1 + e[4].squeeze(2)) + e[3].squeeze(2)
+                    )
                 x = x + y * e[5].squeeze(2)
                 return x
         else:
@@ -530,23 +737,27 @@ class CausalWanAttentionBlock(nn.Module):
             num_frames, frame_seqlen = e_num_frames, x.shape[1] // e_num_frames
 
             # self-attention
-            y = self.self_attn(
-                (self.norm1(x).unflatten(dim=1, sizes=(num_frames, frame_seqlen)) * (1 + e[1]) + e[0]).flatten(1, 2),
-                seq_lens, grid_sizes,
-                freqs, block_mask, kv_cache, current_start, cache_start,
-                viewmats=viewmats, Ks=Ks, prope_kv_cache=prope_kv_cache)
+            with _stage1_nvtx_range("stage1/block_self_attention"):
+                y = self.self_attn(
+                    (self.norm1(x).unflatten(dim=1, sizes=(num_frames, frame_seqlen)) * (1 + e[1]) + e[0]).flatten(1, 2),
+                    seq_lens, grid_sizes,
+                    freqs, block_mask, kv_cache, current_start, cache_start,
+                    viewmats=viewmats, Ks=Ks, prope_kv_cache=prope_kv_cache)
 
             # with amp.autocast(dtype=torch.float32):
             x = x + (y.unflatten(dim=1, sizes=(num_frames, frame_seqlen)) * e[2]).flatten(1, 2)
 
             # cross-attention & ffn function
             def cross_attn_ffn(x, context, context_lens, e, crossattn_cache=None):
-                x = x + self.cross_attn(self.norm3(x), context,
-                                        context_lens, crossattn_cache=crossattn_cache)
-                y = self.ffn(
-                    (self.norm2(x).unflatten(dim=1, sizes=(num_frames,
-                     frame_seqlen)) * (1 + e[4]) + e[3]).flatten(1, 2)
-                )
+                with _stage1_nvtx_range("stage1/block_cross_attention"):
+                    x = x + self.cross_attn(
+                        self.norm3(x), context,
+                        context_lens, crossattn_cache=crossattn_cache)
+                with _stage1_nvtx_range("stage1/block_ffn"):
+                    y = self.ffn(
+                        (self.norm2(x).unflatten(dim=1, sizes=(num_frames,
+                         frame_seqlen)) * (1 + e[4]) + e[3]).flatten(1, 2)
+                    )
                 # with amp.autocast(dtype=torch.float32):
                 x = x + (y.unflatten(dim=1, sizes=(num_frames,
                          frame_seqlen)) * e[5]).flatten(1, 2)
@@ -676,6 +887,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         self.qk_norm = qk_norm
         self.cross_attn_norm = cross_attn_norm
         self.eps = eps
+        self.selective_checkpoint_flash_attention = False
 
         # embeddings
         self.patch_embedding = nn.Conv3d(
@@ -1358,10 +1570,15 @@ class CausalWanModel(ModelMixin, ConfigMixin):
 
         for block in self.blocks:
             if torch.is_grad_enabled() and self.gradient_checkpointing:
+                checkpoint_kwargs = {"use_reentrant": False}
+                if self.selective_checkpoint_flash_attention:
+                    checkpoint_kwargs["context_fn"] = (
+                        _create_selective_flash_checkpoint_contexts
+                    )
                 x = torch.utils.checkpoint.checkpoint(
                     create_custom_forward(block),
                     x, **kwargs,
-                    use_reentrant=False,
+                    **checkpoint_kwargs,
                 )
             else:
                 x = block(x, **kwargs)

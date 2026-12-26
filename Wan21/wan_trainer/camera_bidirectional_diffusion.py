@@ -10,6 +10,7 @@ All other logic (save, train loop, FSDP, EMA) inherited from base Trainer.
 
 import gc
 import logging
+from contextlib import contextmanager, nullcontext
 
 from wan_utils.dataset import cycle, CameraLatentLMDBDataset
 from wan_utils.misc import set_seed
@@ -21,7 +22,24 @@ import time
 import os
 from wan_utils.distributed import EMA_FSDP, barrier, fsdp_wrap, fsdp_state_dict, launch_distributed_job, get_fsdp_process_group, get_sp_data_sampler, get_sp_seed_offset
 
-from wan_trainer.bidirectional_diffusion import Trainer as _Base
+from wan_trainer.bidirectional_diffusion import Trainer as _Base, _nvtx_range
+
+
+@contextmanager
+def _cuda_phase(event_pairs, name, enabled, nvtx_enabled=False):
+    with _nvtx_range(name.removesuffix("_gpu_s"), nvtx_enabled):
+        if not enabled:
+            yield
+            return
+
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        try:
+            yield
+        finally:
+            end.record()
+            event_pairs.setdefault(name, []).append((start, end))
 
 
 class Trainer(_Base):
@@ -96,7 +114,11 @@ class Trainer(_Base):
         self.dataset = dataset
         sampler = get_sp_data_sampler(dataset, shuffle=True, drop_last=True)
         dataloader = torch.utils.data.DataLoader(
-            dataset, batch_size=config.batch_size, sampler=sampler, num_workers=8)
+            dataset,
+            batch_size=config.batch_size,
+            sampler=sampler,
+            num_workers=8,
+        )
         if dist.get_rank() == 0:
             print("DATASET SIZE %d" % len(dataset))
         self.dataloader = cycle(dataloader)
@@ -152,54 +174,157 @@ class Trainer(_Base):
 
     def train_one_step(self, batch):
         self.log_iters = 1
+        record_phases = bool(
+            getattr(self.config, "profile_phases", False)
+            and getattr(self, "_record_baseline_step", False)
+        )
+        record_nsight = bool(getattr(self, "_nsight_profile_step", False))
+        phase_event_pairs = {}
+        inner_data_wait_s = 0.0
 
-        if self.step % 20 == 0:
+        if (
+            not getattr(self.config, "benchmark_core", False)
+            and self.step % 20 == 0
+        ):
             torch.cuda.empty_cache()
 
-        text_prompts = batch["prompts"]
-        if not self.config.load_raw_video:
-            clean_latent = batch["clean_latent"].to(device=self.device, dtype=self.dtype)
-        else:
-            frames = batch["frames"].to(device=self.device, dtype=self.dtype)
-            with torch.no_grad():
-                clean_latent = self.model.vae.encode_to_latent(frames).to(device=self.device, dtype=self.dtype)
-        image_latent = clean_latent[:, 0:1, ]
+        grad_accum_steps = self.config.grad_accum_steps
+        accumulated_loss = torch.zeros((), device=self.device)
+        self.generator_optimizer.zero_grad(set_to_none=True)
 
-        viewmats = batch["viewmats"].to(device=self.device, dtype=self.dtype)
-        Ks = batch["Ks"].to(device=self.device, dtype=self.dtype)
+        for micro_step in range(grad_accum_steps):
+            if record_nsight:
+                torch.cuda.nvtx.range_push(f"microbatch_{micro_step}")
+            if micro_step > 0:
+                data_start = time.perf_counter()
+                with _nvtx_range("inner_data_wait", record_nsight):
+                    batch = next(self.dataloader)
+                inner_data_wait_s += time.perf_counter() - data_start
 
-        batch_size = len(text_prompts)
-        image_or_video_shape = list(self.config.image_or_video_shape)
-        image_or_video_shape[0] = batch_size
+            text_prompts = batch["prompts"]
+            with _cuda_phase(
+                phase_event_pairs,
+                "h2d_gpu_s",
+                record_phases,
+                record_nsight,
+            ):
+                if not self.config.load_raw_video:
+                    clean_latent = batch["clean_latent"].to(
+                        device=self.device, dtype=self.dtype
+                    )
+                else:
+                    frames = batch["frames"].to(
+                        device=self.device, dtype=self.dtype
+                    )
+                    with torch.no_grad():
+                        clean_latent = self.model.vae.encode_to_latent(frames).to(
+                            device=self.device, dtype=self.dtype
+                        )
+                image_latent = clean_latent[:, 0:1, ]
 
-        with torch.no_grad():
-            conditional_dict = self.model.text_encoder(text_prompts=text_prompts)
-            if not getattr(self, "unconditional_dict", None):
-                unconditional_dict = self.model.text_encoder(
-                    text_prompts=[self.config.negative_prompt] * batch_size)
-                unconditional_dict = {k: v.detach() for k, v in unconditional_dict.items()}
-                self.unconditional_dict = unconditional_dict
-            else:
-                unconditional_dict = self.unconditional_dict
+                viewmats = batch["viewmats"].to(
+                    device=self.device, dtype=self.dtype
+                )
+                Ks = batch["Ks"].to(device=self.device, dtype=self.dtype)
 
-        generator_loss, log_dict = self.model.generator_loss(
-            image_or_video_shape=image_or_video_shape,
-            conditional_dict=conditional_dict,
-            unconditional_dict=unconditional_dict,
-            clean_latent=clean_latent,
-            initial_latent=image_latent,
-            viewmats=viewmats,
-            Ks=Ks
-        )
-        self.generator_optimizer.zero_grad()
-        generator_loss.backward()
+            batch_size = len(text_prompts)
+            image_or_video_shape = list(self.config.image_or_video_shape)
+            image_or_video_shape[0] = batch_size
+
+            with _cuda_phase(
+                phase_event_pairs,
+                "text_encoder_gpu_s",
+                record_phases,
+                record_nsight,
+            ):
+                with torch.no_grad():
+                    conditional_dict = self.model.text_encoder(
+                        text_prompts=text_prompts
+                    )
+                    if not getattr(self, "unconditional_dict", None):
+                        unconditional_dict = self.model.text_encoder(
+                            text_prompts=[self.config.negative_prompt] * batch_size
+                        )
+                        unconditional_dict = {
+                            key: value.detach()
+                            for key, value in unconditional_dict.items()
+                        }
+                        self.unconditional_dict = unconditional_dict
+                    else:
+                        unconditional_dict = self.unconditional_dict
+
+            sync_context = (
+                nullcontext()
+                if micro_step == grad_accum_steps - 1
+                else self.model.generator.no_sync()
+            )
+            with sync_context:
+                with _cuda_phase(
+                    phase_event_pairs,
+                    "generator_loss_forward_gpu_s",
+                    record_phases,
+                    record_nsight,
+                ):
+                    benchmark_disable_prope = bool(
+                        getattr(
+                            self.config, "benchmark_disable_prope", False
+                        )
+                    )
+                    generator_loss, log_dict = self.model.generator_loss(
+                        image_or_video_shape=image_or_video_shape,
+                        conditional_dict=conditional_dict,
+                        unconditional_dict=unconditional_dict,
+                        clean_latent=clean_latent,
+                        initial_latent=image_latent,
+                        viewmats=None if benchmark_disable_prope else viewmats,
+                        Ks=None if benchmark_disable_prope else Ks,
+                    )
+                with _cuda_phase(
+                    phase_event_pairs,
+                    "backward_gpu_s",
+                    record_phases,
+                    record_nsight,
+                ):
+                    (generator_loss / grad_accum_steps).backward()
+            accumulated_loss += generator_loss.detach()
+            if record_nsight:
+                torch.cuda.nvtx.range_pop()
+
         if self.is_main_process and not getattr(self, "_first_bp_logged", False):
             print("[Trainer Entry] Wan21/wan_trainer/camera_bidirectional_diffusion.py :: Trainer.train_one_step (first BP done)", flush=True)
             self._first_bp_logged = True
-        generator_grad_norm = self.model.generator.clip_grad_norm_(self.max_grad_norm)
-        self.generator_optimizer.step()
+        with _cuda_phase(
+            phase_event_pairs,
+            "grad_clip_gpu_s",
+            record_phases,
+            record_nsight,
+        ):
+            generator_grad_norm = self.model.generator.clip_grad_norm_(
+                self.max_grad_norm
+            )
+        with _cuda_phase(
+            phase_event_pairs,
+            "optimizer_step_gpu_s",
+            record_phases,
+            record_nsight,
+        ):
+            self.generator_optimizer.step()
+
+        if record_phases:
+            if not hasattr(self, "_baseline_phase_event_records"):
+                self._baseline_phase_event_records = []
+            self._baseline_phase_event_records.append({
+                "events": phase_event_pairs,
+                "inner_data_wait_s": inner_data_wait_s,
+            })
 
         self.step += 1
+        generator_loss = accumulated_loss / grad_accum_steps
+        if getattr(self.config, "quality_signature_path", ""):
+            self._last_quality_signature = {
+                "generator_loss": generator_loss.item(),
+                "generator_grad_norm": generator_grad_norm.item(),
+            }
 
         if self.is_main_process and not self.disable_wandb:
             wandb.log({
@@ -207,7 +332,10 @@ class Trainer(_Base):
                 "generator_grad_norm": generator_grad_norm.item(),
             }, step=self.step)
 
-        if self.step % self.config.gc_interval == 0:
+        if (
+            not getattr(self.config, "benchmark_core", False)
+            and self.step % self.config.gc_interval == 0
+        ):
             if dist.get_rank() == 0:
                 logging.info("DistGarbageCollector: Running GC.")
             gc.collect()

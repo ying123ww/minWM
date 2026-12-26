@@ -12,19 +12,38 @@ from wan.modules.causal_model import CausalWanModel
 
 
 class WanTextEncoder(torch.nn.Module):
-    def __init__(self) -> None:
+    def __init__(self, low_cpu_mem_usage: bool = False) -> None:
         super().__init__()
 
-        self.text_encoder = umt5_xxl(
-            encoder_only=True,
-            return_tokenizer=False,
-            dtype=torch.float32,
-            device=torch.device('cpu')
-        ).eval().requires_grad_(False)
-        self.text_encoder.load_state_dict(
-            torch.load("Wan21/wan_models/Wan2.1-T2V-1.3B/models_t5_umt5-xxl-enc-bf16.pth",
-                       map_location='cpu', weights_only=False)
+        checkpoint_path = (
+            "Wan21/wan_models/Wan2.1-T2V-1.3B/"
+            "models_t5_umt5-xxl-enc-bf16.pth"
         )
+        if low_cpu_mem_usage:
+            state_dict = torch.load(
+                checkpoint_path,
+                map_location="cpu",
+                mmap=True,
+                weights_only=True,
+            )
+            checkpoint_dtype = next(iter(state_dict.values())).dtype
+            self.text_encoder = umt5_xxl(
+                encoder_only=True,
+                return_tokenizer=False,
+                dtype=checkpoint_dtype,
+                device=torch.device("meta"),
+            ).eval().requires_grad_(False)
+            self.text_encoder.load_state_dict(state_dict, assign=True)
+        else:
+            self.text_encoder = umt5_xxl(
+                encoder_only=True,
+                return_tokenizer=False,
+                dtype=torch.float32,
+                device=torch.device('cpu')
+            ).eval().requires_grad_(False)
+            self.text_encoder.load_state_dict(
+                torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+            )
 
         self.tokenizer = HuggingfaceTokenizer(
             name="Wan21/wan_models/Wan2.1-T2V-1.3B/google/umt5-xxl/", seq_len=512, clean='whitespace')
@@ -46,7 +65,7 @@ class WanTextEncoder(torch.nn.Module):
             u[v:] = 0.0  # set padding to 0.0
 
         return {
-            "prompt_embeds": context
+            "prompt_embeds": context,
         }
 
 

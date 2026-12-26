@@ -3,6 +3,7 @@ import math
 
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import create_selective_checkpoint_contexts
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.modeling_utils import ModelMixin
 from einops import repeat
@@ -20,6 +21,12 @@ except ImportError:
     _HAS_SP_INFRA = False
 
 __all__ = ['WanModel']
+
+
+def _create_selective_checkpoint_contexts():
+    """Cache exact FlashAttention outputs during activation checkpointing."""
+    flash_forward = torch.ops.flash_attn._flash_attn_varlen_forward.default
+    return create_selective_checkpoint_contexts([flash_forward])
 
 
 def sinusoidal_embedding_1d(dim, position):
@@ -651,6 +658,7 @@ class WanModel(ModelMixin, ConfigMixin):
         self.cross_attn_norm = cross_attn_norm
         self.eps = eps
         self.local_attn_size = 21
+        self.selective_checkpoint_flash_attention = False
 
         # embeddings
         self.patch_embedding = nn.Conv3d(
@@ -862,12 +870,25 @@ class WanModel(ModelMixin, ConfigMixin):
             # x = torch.cat([registers, x], dim=1)
 
         gan_idx = 0
+        checkpoint_interval = int(
+            getattr(self, "gradient_checkpointing_interval", 1)
+        )
         for ii, block in enumerate(self.blocks):
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
+            checkpoint_block = (
+                torch.is_grad_enabled()
+                and self.gradient_checkpointing
+                and (ii + 1) % checkpoint_interval == 0
+            )
+            if checkpoint_block:
+                checkpoint_kwargs = {"use_reentrant": False}
+                if self.selective_checkpoint_flash_attention:
+                    checkpoint_kwargs["context_fn"] = (
+                        _create_selective_checkpoint_contexts
+                    )
                 x = torch.utils.checkpoint.checkpoint(
                     create_custom_forward(block),
                     x, **kwargs,
-                    use_reentrant=False,
+                    **checkpoint_kwargs,
                 )
             else:
                 x = block(x, **kwargs)

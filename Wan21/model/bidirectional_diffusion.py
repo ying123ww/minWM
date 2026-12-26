@@ -21,7 +21,12 @@ class BidirectionalDiffusion(BaseModel):
 
         if args.gradient_checkpointing:
             self.generator.enable_gradient_checkpointing()
-
+            self.generator.model.gradient_checkpointing_interval = int(
+                getattr(args, "gradient_checkpointing_interval", 1)
+            )
+            self.generator.model.selective_checkpoint_flash_attention = bool(
+                getattr(args, "selective_checkpoint_flash_attention", False)
+            )
         self.num_train_timestep = args.num_train_timestep
         self.min_step = int(0.02 * self.num_train_timestep)
         self.max_step = int(0.98 * self.num_train_timestep)

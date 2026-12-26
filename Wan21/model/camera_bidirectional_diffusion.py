@@ -21,7 +21,9 @@ class CameraBidirectionalDiffusion(BidirectionalDiffusion):
         self.generator.model.requires_grad_(True)
 
         from wan_utils.wan_wrapper import WanTextEncoder, WanVAEWrapper
-        self.text_encoder = WanTextEncoder()
+        self.text_encoder = WanTextEncoder(
+            low_cpu_mem_usage=getattr(args, "low_cpu_mem_init", False)
+        )
         self.text_encoder.requires_grad_(False)
 
         self.vae = WanVAEWrapper()

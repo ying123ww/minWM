@@ -66,6 +66,9 @@ bash Wan21/scripts/data_preprocessing/run_build_worldplaygen_lmdb.sh
 ```
 
 The merged LMDB lands at `./dataset/Wan21/Action2V/data/`.
+For the profiled bottleneck analysis, resumable encoder changes, validated
+runtime knobs, and FP32/BF16 quality gates, see
+[`docs/wan_lmdb_preencoding_optimization.md`](docs/wan_lmdb_preencoding_optimization.md).
 
 > Wan's CFG negative prompt is written into the config (`Wan21/configs/causal_forcing_dmd_camera.yaml:38`), so no `.pt` preencoding is needed; hence no equivalent of HY's `others/HY/Action2V/` download step.
 
@@ -135,6 +138,10 @@ Convert the bidirectional model from Phase 1 into causal + teacher-forcing AR. S
 ```bash
 bash Wan21/scripts/training/run_stage1_ar_camera.sh
 ```
+
+该 launcher 默认启用与 teacher-forcing mask 数学等价的 packed
+FlashAttention 路径；8×A100 的 profiling、质量门禁、回退命令和被否决实验见
+[`docs/wan_stage1_ai_infra_optimization_20260801.md`](docs/wan_stage1_ai_infra_optimization_20260801.md)。
 
 By default ckpts land at `logs/ar_camera_tf/checkpoint_model_<step>/model.pt`. After training, pick the best step and promote `model.pt` to `./ckpts/Wan21/Action2V/ar_diffusion_tf/`, matching the predownload layout used in §1.2 Stage 2(a) (1):
 

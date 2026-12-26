@@ -15,12 +15,23 @@ class CausalDiffusion(BaseModel):
         self.num_frame_per_block = getattr(args, "num_frame_per_block", 1)
         if self.num_frame_per_block > 1:
             self.generator.model.num_frame_per_block = self.num_frame_per_block
+        packed_tf_flash_attention = bool(
+            getattr(args, "packed_tf_flash_attention", False)
+        )
+        for block in self.generator.model.blocks:
+            block.self_attn.num_frame_per_block = self.num_frame_per_block
+            block.self_attn.packed_tf_flash_attention = (
+                packed_tf_flash_attention
+            )
         self.independent_first_frame = getattr(args, "independent_first_frame", False)
         if self.independent_first_frame:
             self.generator.model.independent_first_frame = True
 
         if args.gradient_checkpointing:
             self.generator.enable_gradient_checkpointing()
+            self.generator.model.selective_checkpoint_flash_attention = bool(
+                getattr(args, "selective_checkpoint_flash_attention", False)
+            )
 
         # Step 2: Initialize all hyperparameters
         self.num_train_timestep = args.num_train_timestep
