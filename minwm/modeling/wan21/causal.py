@@ -18,8 +18,13 @@ from torch.nn.attention.flex_attention import BlockMask, create_block_mask
 
 from minwm.distributed.collective import sp_all_gather
 from minwm.distributed.parallel_dims import get_parallel_state
+from minwm.modeling.common.prope import prepare_prope_geometry
 from minwm.modeling.wan21.layers.norm import WanLayerNorm
-from minwm.modeling.wan21.layers.rope import rope_params, sinusoidal_embedding_1d
+from minwm.modeling.wan21.layers.rope import (
+    prepare_causal_rope_freqs,
+    rope_params,
+    sinusoidal_embedding_1d,
+)
 
 from .blocks import CausalWanAttentionBlock
 from .model import MLPProj
@@ -402,7 +407,10 @@ class CausalWan21Model(ModelMixin, ConfigMixin):
         viewmats=None,
         Ks=None,
         prope_kv_cache=None,
-    ):
+        prope_geometry_cache: dict | None = None,
+        rotary_cache: dict | None = None,
+        cache_only: bool = False,
+    ) -> torch.Tensor | None:
         """KV-cached autoregressive inference, one latent frame at a time.
 
         See Algorithm 2 of CausVid (https://arxiv.org/abs/2412.07772).
@@ -421,10 +429,20 @@ class CausalWan21Model(ModelMixin, ConfigMixin):
             viewmats (Tensor, optional): camera extrinsics, ``[B, F, 4, 4]``.
             Ks (Tensor, optional): camera intrinsics, ``[B, F, 3, 3]``.
             prope_kv_cache (dict, optional): per-block PRoPE KV caches.
+            prope_geometry_cache (dict, optional): inference-only geometry storage for
+                one block with fixed cameras, token layout and parallel configuration.
+                The caller must discard it before any of those inputs change.
+            rotary_cache (dict, optional): inference-only storage for one block's
+                fixed global-token grid and rotary offset. Discard it between blocks.
+            cache_only (bool): update all transformer caches without computing the
+                denoised output. Requires no-grad execution.
 
         Returns:
-            Tensor: denoised video, shape ``[B, C_out, F, H, W]``.
+            Tensor | None: denoised video, shape ``[B, C_out, F, H, W]``, or None
+                when ``cache_only`` is True.
         """
+        if cache_only and torch.is_grad_enabled():
+            raise ValueError("cache_only requires no-grad execution")
         if self.model_type == "i2v":
             assert clip_fea is not None and y is not None
 
@@ -446,14 +464,28 @@ class CausalWan21Model(ModelMixin, ConfigMixin):
         e0 = self.time_projection(e).unflatten(1, (6, self.dim)).unflatten(0, t.shape)
 
         context_lens = None
-        context = self.text_embedding(
-            torch.stack(
-                [torch.cat([u, u.new_zeros(self.text_len - u.size(0), u.size(1))]) for u in context]
-            )
+        cached_text = (
+            not torch.is_grad_enabled()
+            and self.model_type == "t2v"
+            and clip_fea is None
+            and crossattn_cache is not None
+            and all(cache is not None and cache.get("is_init") for cache in crossattn_cache)
         )
-
-        if clip_fea is not None:
-            context = torch.cat([self.img_emb(clip_fea), context], dim=1)
+        if cached_text:
+            # Every T2V block reads its cached text K/V, so the projected context
+            # has no consumer. Keep the grad-enabled preparation path unchanged.
+            context = None
+        else:
+            context = self.text_embedding(
+                torch.stack(
+                    [
+                        torch.cat([u, u.new_zeros(self.text_len - u.size(0), u.size(1))])
+                        for u in context
+                    ]
+                )
+            )
+            if clip_fea is not None:
+                context = torch.cat([self.img_emb(clip_fea), context], dim=1)
 
         parallel_dims = get_parallel_state()
         sp_enabled = parallel_dims.sp_enabled
@@ -462,7 +494,21 @@ class CausalWan21Model(ModelMixin, ConfigMixin):
             sp_rank = parallel_dims.sp_rank
             x = torch.chunk(x, sp_size, dim=1)[sp_rank]
 
-        if viewmats is not None:
+        reuse_geometry = (
+            not torch.is_grad_enabled()
+            and self.use_prope
+            and viewmats is not None
+            and prope_kv_cache is not None
+        )
+        prepared = (
+            prope_geometry_cache.get("prepared")
+            if reuse_geometry and prope_geometry_cache is not None
+            else None
+        )
+        prope_geometry = None
+        if prepared is not None:
+            viewmats, Ks, prope_geometry = prepared
+        elif viewmats is not None:
             expanded_vm, expanded_ks = [], []
             single_seq_len = seq_lens[0].item()
             for i, (f, h, w) in enumerate(grid_sizes.tolist()):
@@ -484,6 +530,24 @@ class CausalWan21Model(ModelMixin, ConfigMixin):
                 viewmats = torch.chunk(viewmats, sp_size, dim=1)[sp_rank]
                 Ks = torch.chunk(Ks, sp_size, dim=1)[sp_rank]
 
+            if reuse_geometry:
+                prope_geometry = prepare_prope_geometry(viewmats=viewmats, Ks=Ks)
+                if prope_geometry_cache is not None:
+                    prope_geometry_cache["prepared"] = (viewmats, Ks, prope_geometry)
+
+        rotary_freqs = None
+        if not torch.is_grad_enabled() and rotary_cache is not None:
+            rotary_freqs = rotary_cache.get("wan_rotary")
+            if rotary_freqs is None:
+                frame_seqlen = math.prod(grid_sizes[0][1:]).item()
+                rotary_freqs = prepare_causal_rope_freqs(
+                    grid_sizes,
+                    self.freqs,
+                    self.dim // self.num_heads,
+                    current_start // frame_seqlen,
+                )
+                rotary_cache["wan_rotary"] = rotary_freqs
+
         kwargs = dict(
             e=e0,
             seq_lens=seq_lens,
@@ -492,10 +556,12 @@ class CausalWan21Model(ModelMixin, ConfigMixin):
             context=context,
             context_lens=context_lens,
             block_mask=self.block_mask,
+            rotary_freqs=rotary_freqs,
         )
         if viewmats is not None:
             kwargs["viewmats"] = viewmats
             kwargs["Ks"] = Ks
+            kwargs["prope_geometry"] = prope_geometry
 
         for block_index, block in enumerate(self.blocks):
             kwargs.update(
@@ -517,6 +583,9 @@ class CausalWan21Model(ModelMixin, ConfigMixin):
                 x = torch.utils.checkpoint.checkpoint(block, x, **kwargs, use_reentrant=False)
             else:
                 x = block(x, **kwargs)
+
+        if cache_only:
+            return None
 
         if sp_enabled:
             x = sp_all_gather(x, dim=1)
@@ -760,7 +829,7 @@ class CausalWan21Model(ModelMixin, ConfigMixin):
         x = self.unpatchify(x, grid_sizes)
         return torch.stack(x)
 
-    def forward(self, *args, **kwargs) -> torch.Tensor:
+    def forward(self, *args, **kwargs) -> torch.Tensor | None:
         """Dispatch to inference (KV cache present) or training forward."""
         if kwargs.get("kv_cache", None) is not None:
             return self._forward_inference(*args, **kwargs)

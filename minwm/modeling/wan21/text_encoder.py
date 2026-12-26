@@ -17,9 +17,6 @@ from torch import Tensor
 
 from minwm.utils.dtype import resolve_dtype
 
-from .t5 import umt5_xxl
-from .tokenizers import HuggingfaceTokenizer
-
 
 class Wan21TextEncoder(torch.nn.Module):
     """Frozen umt5-xxl encoder producing per-prompt context embeddings.
@@ -40,7 +37,11 @@ class Wan21TextEncoder(torch.nn.Module):
         text_len: int = 512,
         dtype: str | torch.dtype = "bfloat16",
     ) -> None:
+        from .t5 import umt5_xxl
+        from .tokenizers import HuggingfaceTokenizer
+
         super().__init__()
+        self._cache_revision = 0
         self.text_len = text_len
         torch_dtype = resolve_dtype(dtype)
 
@@ -60,6 +61,25 @@ class Wan21TextEncoder(torch.nn.Module):
         self.tokenizer = HuggingfaceTokenizer(
             name=tokenizer_path, seq_len=text_len, clean="whitespace"
         )
+        self.eval()
+
+    def train(self, mode: bool = True):
+        """Set module mode and invalidate reusable frozen embeddings."""
+        self._cache_revision += 1
+        return super().train(mode)
+
+    def requires_grad_(self, requires_grad: bool = True):
+        """Set parameter trainability and invalidate reusable frozen embeddings."""
+        self._cache_revision += 1
+        return super().requires_grad_(requires_grad)
+
+    def _apply(self, fn, recurse=True):
+        self._cache_revision += 1
+        return super()._apply(fn, recurse=recurse)
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        self._cache_revision += 1
+        return super()._load_from_state_dict(*args, **kwargs)
 
     @property
     def device(self) -> torch.device:

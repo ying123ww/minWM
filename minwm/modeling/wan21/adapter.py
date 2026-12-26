@@ -42,6 +42,8 @@ class Wan21Adapter(ModelAdapter):
         # The encoder is config-built on CPU; move it to the training/inference
         # device on first use and cache that device.
         self._text_encoder_device: torch.device | None = None
+        self._text_encoder_instance: nn.Module | None = None
+        self._negative_text_cache: tuple[tuple, list[Tensor]] | None = None
 
     def attach_text_encoder(self, text_encoder: nn.Module) -> None:
         """Store the recipe-built text encoder (only if not already config-built)."""
@@ -51,6 +53,39 @@ class Wan21Adapter(ModelAdapter):
     def set_negative_prompt(self, negative_prompt: str) -> None:
         """Store the CFG negative-prompt text for :meth:`null_conditioning`."""
         self.negative_prompt = negative_prompt
+        self._negative_text_cache = None
+
+    def _negative_cache_key(self, batch_size: int, device: torch.device) -> tuple | None:
+        from .text_encoder import Wan21TextEncoder
+
+        encoder = self.text_encoder
+        if (
+            type(encoder) is not Wan21TextEncoder
+            or any(module.training for module in encoder.modules())
+            or any(parameter.requires_grad for parameter in encoder.parameters())
+        ):
+            return None
+        parameter = next(encoder.parameters())
+        device = torch.device(device)
+        autocast_dtype = (
+            torch.get_autocast_dtype(device.type)
+            if torch.is_autocast_enabled(device.type)
+            else None
+        )
+        return (
+            encoder,
+            encoder.text_encoder,
+            encoder.tokenizer,
+            encoder._cache_revision,
+            self.negative_prompt,
+            batch_size,
+            device,
+            self.dtype,
+            autocast_dtype,
+            encoder.text_len,
+            parameter.device,
+            parameter.dtype,
+        )
 
     def null_conditioning(
         self, batch: dict, batch_size: int, device: torch.device
@@ -63,6 +98,11 @@ class Wan21Adapter(ModelAdapter):
         (the training default) this falls back to the base zero-text context, so
         the DMD / CD uncond stream is unchanged.
 
+        The built-in frozen eval encoder reuses its latest negative embedding;
+        each caller receives independent tensor storage. Reload weights through
+        the encoder wrapper's ``load_state_dict`` or replace the encoder. Direct
+        edits to its inner weights bypass cache invalidation.
+
         Args:
             batch (dict): the (preprocessed) batch.
             batch_size (int): batch size ``B``.
@@ -73,9 +113,23 @@ class Wan21Adapter(ModelAdapter):
             unconditional forward.
         """
         if self.negative_prompt is None:
+            self._negative_text_cache = None
             return super().null_conditioning(batch, batch_size, device)
+        key = self._negative_cache_key(batch_size, device)
+        if key is not None and self._negative_text_cache is not None:
+            cached_key, context = self._negative_text_cache
+            if key == cached_key:
+                return {"context": [value.clone() for value in context]}
+        self._negative_text_cache = None
         negatives = [self.negative_prompt] * batch_size
-        return {"context": self.encode_text(negatives, batch_size, device)}
+        context = self.encode_text(negatives, batch_size, device)
+        if key is not None:
+            # encode_text may move the encoder on its first call, changing its revision.
+            key = self._negative_cache_key(batch_size, device)
+            if key is not None:
+                self._negative_text_cache = (key, context)
+                return {"context": [value.clone() for value in context]}
+        return {"context": context}
 
     def encode_text(
         self, prompts: list | None, batch_size: int, device: torch.device
@@ -86,9 +140,16 @@ class Wan21Adapter(ModelAdapter):
                 raise ValueError(
                     f"encode_text got {len(prompts)} prompts for batch_size {batch_size}"
                 )
-            if self._text_encoder_device != device:
+            parameter = next(self.text_encoder.parameters(), None)
+            if (
+                self._text_encoder_instance is not self.text_encoder
+                or self._text_encoder_device != device
+                or (parameter is not None and parameter.device != device)
+            ):
                 self.text_encoder.to(device)
                 self._text_encoder_device = device
+                self._text_encoder_instance = self.text_encoder
+                self._negative_text_cache = None
             return [c.to(device=device, dtype=self.dtype) for c in self.text_encoder(prompts)]
         return [
             torch.zeros(self.text_len, self.text_dim, device=device, dtype=self.dtype)
@@ -163,7 +224,9 @@ class Wan21Adapter(ModelAdapter):
         head_dim: int,
         dtype: torch.dtype,
         device: torch.device,
-    ) -> list[dict[str, Tensor]]:
+    ) -> list[dict[str, Tensor | int]]:
+        # These offsets depend only on the host-known token counts. Keeping
+        # them on device would synchronize CUDA on every cache read.
         return [
             {
                 "k": torch.zeros(
@@ -172,8 +235,8 @@ class Wan21Adapter(ModelAdapter):
                 "v": torch.zeros(
                     batch_size, kv_size, num_heads, head_dim, dtype=dtype, device=device
                 ),
-                "global_end_index": torch.tensor([0], dtype=torch.long, device=device),
-                "local_end_index": torch.tensor([0], dtype=torch.long, device=device),
+                "global_end_index": 0,
+                "local_end_index": 0,
             }
             for _ in range(len(model.blocks))
         ]
@@ -233,30 +296,7 @@ class Wan21Adapter(ModelAdapter):
             else None
         )
 
-        ca_heads = model.num_heads
-        ca_head_dim = model.dim // ca_heads
-        crossattn_cache = [
-            {
-                "k": torch.zeros(
-                    batch_size,
-                    model.text_len,
-                    ca_heads,
-                    ca_head_dim,
-                    dtype=dtype,
-                    device=device,
-                ),
-                "v": torch.zeros(
-                    batch_size,
-                    model.text_len,
-                    ca_heads,
-                    ca_head_dim,
-                    dtype=dtype,
-                    device=device,
-                ),
-                "is_init": False,
-            }
-            for _ in range(len(model.blocks))
-        ]
+        crossattn_cache = [{"is_init": False} for _ in model.blocks]
         return {
             "kv_cache": kv_cache,
             "crossattn_cache": crossattn_cache,
@@ -295,6 +335,8 @@ class Wan21Adapter(ModelAdapter):
             viewmats=viewmats,
             Ks=Ks,
             prope_kv_cache=cache.get("prope_kv_cache"),
+            prope_geometry_cache=meta.get("prope_geometry_cache"),
+            rotary_cache=meta.get("rotary_cache"),
         )
         return out.permute(0, 2, 1, 3, 4)
 
@@ -331,4 +373,7 @@ class Wan21Adapter(ModelAdapter):
                 viewmats=viewmats,
                 Ks=Ks,
                 prope_kv_cache=cache.get("prope_kv_cache"),
+                prope_geometry_cache=meta.get("prope_geometry_cache"),
+                rotary_cache=meta.get("rotary_cache"),
+                cache_only=True,
             )

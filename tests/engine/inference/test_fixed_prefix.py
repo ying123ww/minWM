@@ -83,7 +83,7 @@ def test_causal_pipeline_primes_prefix_cache_and_starts_after_it():
 
     torch.testing.assert_close(output["latents"][:, :1], prefix)
     assert adapter.forward_starts == [1, 3]
-    assert adapter.refresh_starts == [0, 1, 3]
+    assert adapter.refresh_starts == [0, 1]
 
 
 def test_self_forcing_primes_prefix_cache_and_starts_after_it():

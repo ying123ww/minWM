@@ -33,10 +33,64 @@ Two halves live together here:
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
 
 import torch
 import torch.nn as nn
+
+
+@dataclass(frozen=True)
+class PropeGeometry:
+    """Camera projections reusable across attention layers with the same camera layout.
+
+    Attributes:
+        projection (Tensor): camera projection matrices ``[B, cameras, 4, 4]``.
+        projection_t (Tensor): transposed camera projection matrices.
+        inverse_projection (Tensor): inverse camera projection matrices.
+    """
+
+    projection: torch.Tensor
+    projection_t: torch.Tensor
+    inverse_projection: torch.Tensor
+
+
+def prepare_prope_geometry(*, viewmats: torch.Tensor, Ks: torch.Tensor | None) -> PropeGeometry:
+    """Prepare camera transforms without detaching their autograd graph.
+
+    Reuse is valid only for the same camera values, token layout, device and dtype.
+    The caller owns the lifetime; no geometry is cached globally.
+
+    Args:
+        viewmats (Tensor): camera-from-world matrices ``[B, cameras, 4, 4]``.
+        Ks (Tensor | None): intrinsics ``[B, cameras, 3, 3]``, or None for GTA.
+
+    Returns:
+        PropeGeometry: projections connected to the camera inputs' autograd graph.
+    """
+    batch, cameras, _, _ = viewmats.shape
+    assert viewmats.shape == (batch, cameras, 4, 4)
+    assert Ks is None or Ks.shape == (batch, cameras, 3, 3)
+    if Ks is not None:
+        Ks_norm = torch.zeros_like(Ks)
+        Ks_norm[..., 0, 0] = Ks[..., 0, 0]
+        Ks_norm[..., 1, 1] = Ks[..., 1, 1]
+        Ks_norm[..., 0, 2] = 0
+        Ks_norm[..., 1, 2] = 0
+        Ks_norm[..., 2, 2] = 1.0
+        Ks_norm = Ks_norm.to(dtype=Ks.dtype)
+        P = torch.einsum("...ij,...jk->...ik", _lift_K(Ks_norm), viewmats)
+        P_T = P.transpose(-1, -2).to(dtype=viewmats.dtype)
+        P_inv = torch.einsum(
+            "...ij,...jk->...ik",
+            _invert_SE3(viewmats),
+            _lift_K(_invert_K(Ks_norm)),
+        ).to(dtype=viewmats.dtype)
+    else:
+        P = viewmats
+        P_T = P.transpose(-1, -2)
+        P_inv = _invert_SE3(viewmats)
+    return PropeGeometry(P, P_T, P_inv)
 
 
 def prope_qkv(
@@ -55,6 +109,7 @@ def prope_qkv(
     mask: torch.Tensor | None = None,
     kv_cache=None,
     is_cache: bool = False,
+    prope_geometry: PropeGeometry | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
     """Apply PRoPE-style positional encoding to q/k/v.
@@ -79,6 +134,7 @@ def prope_qkv(
         mask (torch.Tensor | None): optional attention mask (unused here).
         kv_cache: optional KV cache (unused here).
         is_cache (bool): cache flag (unused here).
+        prope_geometry (PropeGeometry | None): prepared transforms for these cameras.
 
     Returns:
         tuple: ``(query, key, value, apply_fn_o)`` — the PRoPE-transformed q/k/v
@@ -102,6 +158,7 @@ def prope_qkv(
         image_height=image_height,
         coeffs_x=coeffs_x,
         coeffs_y=coeffs_y,
+        prope_geometry=prope_geometry,
     )
 
     query = apply_fn_q(q)
@@ -121,6 +178,7 @@ def _prepare_apply_fns_all_dim(
     image_height: int,  # Height of the image. Used to normalize intrinsics.
     coeffs_x: torch.Tensor | None = None,
     coeffs_y: torch.Tensor | None = None,
+    prope_geometry: PropeGeometry | None = None,
 ) -> tuple[
     Callable[[torch.Tensor], torch.Tensor],
     Callable[[torch.Tensor], torch.Tensor],
@@ -129,36 +187,12 @@ def _prepare_apply_fns_all_dim(
     """Prepare transforms for PRoPE-style positional encoding."""
     batch, cameras, _, _ = viewmats.shape
 
-    # Normalize camera intrinsics.
-    if Ks is not None:
-        Ks_norm = torch.zeros_like(Ks)
-        Ks_norm[..., 0, 0] = Ks[..., 0, 0]
-        Ks_norm[..., 1, 1] = Ks[..., 1, 1]
-        Ks_norm[..., 0, 2] = 0
-        Ks_norm[..., 1, 2] = 0
-        Ks_norm[..., 2, 2] = 1.0
-        Ks_norm = Ks_norm.to(dtype=Ks.dtype)
-        del Ks
-
-        # Compute the camera projection matrices we use in PRoPE.
-        # - K is an `image<-camera` transform.
-        # - viewmats is a `camera<-world` transform.
-        # - P = lift(K) @ viewmats is an `image<-world` transform.
-        P = torch.einsum("...ij,...jk->...ik", _lift_K(Ks_norm), viewmats)
-        P_T = P.transpose(-1, -2).to(dtype=viewmats.dtype)
-        P_inv = torch.einsum(
-            "...ij,...jk->...ik",
-            _invert_SE3(viewmats),
-            _lift_K(_invert_K(Ks_norm)),
-        ).to(dtype=viewmats.dtype)
-
-    else:
-        # GTA formula. P is `camera<-world` transform.
-        P = viewmats
-        P_T = P.transpose(-1, -2)
-        P_inv = _invert_SE3(viewmats)
-
-    assert P.shape == P_inv.shape == (batch, cameras, 4, 4)
+    if prope_geometry is None:
+        prope_geometry = prepare_prope_geometry(viewmats=viewmats, Ks=Ks)
+    P = prope_geometry.projection
+    P_T = prope_geometry.projection_t
+    P_inv = prope_geometry.inverse_projection
+    assert P.shape == P_T.shape == P_inv.shape == (batch, cameras, 4, 4)
 
     # Block-diagonal transforms to the inputs and outputs of the attention operator.
     assert head_dim % 4 == 0

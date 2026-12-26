@@ -375,18 +375,18 @@ def sequence_parallel_attention_vision(
         vision_kv["k_vision"] = key
         vision_kv["v_vision"] = value
 
-    if cache_vision_key is not None:
-        key = torch.cat([cache_vision_key, key], dim=2)
-        value = torch.cat([cache_vision_value, value], dim=2)
-
     encoder_key = kv_cache[block_idx]["k_txt"]
     encoder_value = kv_cache[block_idx]["v_txt"]
     text_mask = kv_cache[block_idx].get("text_mask")
     if text_mask is not None:
         text_mask = text_mask.bool().to(query.device)
 
-    key = torch.cat([encoder_key, key], dim=2)
-    value = torch.cat([encoder_value, value], dim=2)
+    if cache_vision_key is None:
+        key = torch.cat([encoder_key, key], dim=2)
+        value = torch.cat([encoder_value, value], dim=2)
+    else:
+        key = torch.cat([encoder_key, cache_vision_key, key], dim=2)
+        value = torch.cat([encoder_value, cache_vision_value, value], dim=2)
 
     infer_state = get_infer_state()
     enable_sageattn = (

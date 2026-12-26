@@ -441,8 +441,8 @@ class TestPipelineForward:
         assert output["video"].shape == (1, 2, 3, 4, 4)
         # CFG: cond + uncond forward per step, per block.
         assert adapter.forward_calls == num_blocks * sampler.num_inference_steps * 2
-        # cond + uncond cache refresh per block.
-        assert adapter.refresh_calls == num_blocks * 2
+        # Only blocks with a following consumer need a clean-cache refresh.
+        assert adapter.refresh_calls == (num_blocks - 1) * 2
         assert torch.isfinite(output["video"]).all()
 
     def test_causal_ar_prope_cache_requires_camera_inputs(self):

@@ -246,8 +246,7 @@ class ARDMDRecipe(FlowMatchingRecipeBase):
                 use_prope_cache=self.self_rollout_use_prope_cache,
             )
 
-        clean = batch["clean_latent"].to(device=device, dtype=self.dtype)
-        B, F, C, H, W = clean.shape
+        B, F, C, H, W = batch["clean_latent"].shape
         shape = (B, F, C, H, W)
 
         viewmats: Tensor | None = None
@@ -262,11 +261,11 @@ class ARDMDRecipe(FlowMatchingRecipeBase):
         if batch.get("action") is not None:
             action = batch["action"].to(device=device)
 
+        gen_due = step % self.dfake_gen_update_ratio == 0
         cond = self.adapter.conditioning(batch, B, device)
-        uncond = self.adapter.null_conditioning(batch, B, device)
+        uncond = self.adapter.null_conditioning(batch, B, device) if gen_due else None
 
         args = (cond, uncond, viewmats, Ks, action, initial_latent, device, batch)
-        gen_due = step % self.dfake_gen_update_ratio == 0
         metrics: dict[str, float] = {}
 
         # PARITY-BREAK: critic-schedule. The former HY path was generator-XOR-critic

@@ -303,6 +303,8 @@ class ARGenerationLoop:
                     "current_start": 0,
                     "cache_start": 0,
                     "context_noise": self.context_noise,
+                    "prope_geometry_cache": {},
+                    "rotary_cache": {},
                 }
                 vm_prefix = viewmats[:, :prefix_frames] if viewmats is not None else None
                 ks_prefix = Ks[:, :prefix_frames] if Ks is not None else None
@@ -318,6 +320,8 @@ class ARGenerationLoop:
                         Ks=ks_prefix,
                         action=act_prefix,
                     )
+                prefix_meta["prope_geometry_cache"].clear()
+                prefix_meta["rotary_cache"].clear()
             for block_idx in range(num_blocks):
                 f_start = prefix_frames + block_idx * self.num_frame_per_block
                 f_end = f_start + self.num_frame_per_block
@@ -333,6 +337,9 @@ class ARGenerationLoop:
                     "seq_len": seq_len,
                     "current_start": f_start * frame_seqlen,
                     "context_noise": self.context_noise,
+                    # Camera conditions are fixed across this block's steps and CFG branches.
+                    "prope_geometry_cache": {},
+                    "rotary_cache": {},
                 }
 
                 def forward(noisy_block: Tensor, timestep: Tensor) -> Tensor:
@@ -364,17 +371,24 @@ class ARGenerationLoop:
                 )
 
                 output[:, frame_slice] = clean
-                for cond_stream, cache in branches:
-                    self.adapter.rollout_refresh_cache(
-                        self.generator,
-                        clean_block=clean,
-                        cache=cache,
-                        cond=cond_stream,
-                        meta=meta,
-                        viewmats=vm_chunk,
-                        Ks=ks_chunk,
-                        action=act_chunk,
-                    )
+                # Only later blocks consume clean-context KV. The final block's
+                # caches are discarded below, so its refresh would be a full
+                # model forward with no consumer.
+                if block_idx + 1 < num_blocks:
+                    for cond_stream, cache in branches:
+                        self.adapter.rollout_refresh_cache(
+                            self.generator,
+                            clean_block=clean,
+                            cache=cache,
+                            cond=cond_stream,
+                            meta=meta,
+                            viewmats=vm_chunk,
+                            Ks=ks_chunk,
+                            action=act_chunk,
+                        )
+
+                meta["prope_geometry_cache"].clear()
+                meta["rotary_cache"].clear()
 
         # Free the (possibly large, fully-grown) KV caches before the VAE decode:
         # decode's temporal conv3d wants a big contiguous allocation and the
@@ -382,6 +396,8 @@ class ARGenerationLoop:
         # (rather than ``del``) so the ``forward`` closure's captured name stays
         # bound.
         branches = None
+        # Prefix/intermediate refresh loops also retain their last cache locally.
+        cache = None
 
         out: dict = {"latents": output}
         if self.vae is not None:

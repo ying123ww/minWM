@@ -8,6 +8,7 @@ import torch.nn as nn
 
 from minwm.distributed.collective import sp_all_to_all_4D
 from minwm.distributed.parallel_dims import get_parallel_state
+from minwm.modeling.common.prope import PropeGeometry
 from minwm.modeling.wan21.layers.norm import WanLayerNorm
 
 from .attention import WAN_CROSSATTENTION_CLASSES, WanSelfAttention
@@ -164,6 +165,8 @@ class CausalWanSelfAttention(nn.Module):
         viewmats=None,
         Ks=None,
         prope_kv_cache=None,
+        prope_geometry: PropeGeometry | None = None,
+        rotary_freqs: tuple[torch.Tensor, ...] | None = None,
     ):
         """
         Args:
@@ -172,12 +175,15 @@ class CausalWanSelfAttention(nn.Module):
             grid_sizes (Tensor): ``(F, H, W)`` per sample, shape ``[B, 3]``.
             freqs (Tensor): RoPE frequencies.
             block_mask (BlockMask): flex-attention block mask.
-            kv_cache (dict, optional): KV cache dict (``k``, ``v``, indices).
+            kv_cache (dict, optional): KV cache with tensor ``k``/``v`` and
+                Python int ``global_end_index``/``local_end_index`` offsets.
             current_start (int): token offset for causal RoPE.
             cache_start (int, optional): cache write offset (defaults to ``current_start``).
             viewmats (Tensor, optional): camera extrinsics for PRoPE.
             Ks (Tensor, optional): camera intrinsics for PRoPE.
             prope_kv_cache (dict, optional): separate KV cache for the PRoPE path.
+            prope_geometry (PropeGeometry | None): prepared camera transforms.
+            rotary_freqs (tuple[Tensor, ...] | None): prepared global-token RoPE frequencies.
 
         Returns:
             Tensor: attention output, shape ``[B, L, C]``.
@@ -208,6 +214,7 @@ class CausalWanSelfAttention(nn.Module):
                 v.permute(0, 2, 1, 3),
                 viewmats=viewmats,
                 Ks=Ks,
+                prope_geometry=prope_geometry,
             )
             q_p, k_p, v_p = (
                 q_p.permute(0, 2, 1, 3),
@@ -328,43 +335,44 @@ class CausalWanSelfAttention(nn.Module):
 
             frame_seqlen = math.prod(grid_sizes[0][1:]).item()
             roped_q = causal_rope_apply(
-                q, grid_sizes, freqs, start_frame=current_start // frame_seqlen
+                q,
+                grid_sizes,
+                freqs,
+                start_frame=current_start // frame_seqlen,
+                rotary_freqs=rotary_freqs,
             ).type_as(v)
             roped_k = causal_rope_apply(
-                k, grid_sizes, freqs, start_frame=current_start // frame_seqlen
+                k,
+                grid_sizes,
+                freqs,
+                start_frame=current_start // frame_seqlen,
+                rotary_freqs=rotary_freqs,
             ).type_as(v)
 
             current_end = current_start + roped_q.shape[1]
             sink_tokens = self.sink_size * frame_seqlen
             kv_size = kv_cache["k"].shape[1]
             num_new = roped_q.shape[1]
+            global_end = kv_cache["global_end_index"]
+            local_end = kv_cache["local_end_index"]
 
             if (
                 self.local_attn_size != -1
-                and current_end > kv_cache["global_end_index"].item()
-                and num_new + kv_cache["local_end_index"].item() > kv_size
+                and current_end > global_end
+                and num_new + local_end > kv_size
             ):
-                n_evict = num_new + kv_cache["local_end_index"].item() - kv_size
-                n_roll = kv_cache["local_end_index"].item() - n_evict - sink_tokens
+                n_evict = num_new + local_end - kv_size
+                n_roll = local_end - n_evict - sink_tokens
                 kv_cache["k"][:, sink_tokens : sink_tokens + n_roll] = kv_cache["k"][
                     :, sink_tokens + n_evict : sink_tokens + n_evict + n_roll
                 ].clone()
                 kv_cache["v"][:, sink_tokens : sink_tokens + n_roll] = kv_cache["v"][
                     :, sink_tokens + n_evict : sink_tokens + n_evict + n_roll
                 ].clone()
-                le = (
-                    kv_cache["local_end_index"].item()
-                    + current_end
-                    - kv_cache["global_end_index"].item()
-                    - n_evict
-                )
+                le = local_end + current_end - global_end - n_evict
                 ls = le - num_new
             else:
-                le = (
-                    kv_cache["local_end_index"].item()
-                    + current_end
-                    - kv_cache["global_end_index"].item()
-                )
+                le = local_end + current_end - global_end
                 ls = le - num_new
 
             win_start = max(0, le - self.max_attention_size)
@@ -389,36 +397,31 @@ class CausalWanSelfAttention(nn.Module):
                 k_win = kv_cache["k"][:, win_start:le]
                 v_win = kv_cache["v"][:, win_start:le]
             x = _attn(roped_q, k_win, v_win)
-            kv_cache["global_end_index"].fill_(current_end)
-            kv_cache["local_end_index"].fill_(le)
+            kv_cache["global_end_index"] = current_end
+            kv_cache["local_end_index"] = le
 
             if prope_enabled and prope_kv_cache is not None:
                 pc = prope_kv_cache
                 pc_size = pc["k"].shape[1]
+                p_global_end = pc["global_end_index"]
+                p_local_end = pc["local_end_index"]
                 if (
                     self.local_attn_size != -1
-                    and current_end > pc["global_end_index"].item()
-                    and num_new + pc["local_end_index"].item() > pc_size
+                    and current_end > p_global_end
+                    and num_new + p_local_end > pc_size
                 ):
-                    p_evict = num_new + pc["local_end_index"].item() - pc_size
-                    p_roll = pc["local_end_index"].item() - p_evict - sink_tokens
+                    p_evict = num_new + p_local_end - pc_size
+                    p_roll = p_local_end - p_evict - sink_tokens
                     pc["k"][:, sink_tokens : sink_tokens + p_roll] = pc["k"][
                         :, sink_tokens + p_evict : sink_tokens + p_evict + p_roll
                     ].clone()
                     pc["v"][:, sink_tokens : sink_tokens + p_roll] = pc["v"][
                         :, sink_tokens + p_evict : sink_tokens + p_evict + p_roll
                     ].clone()
-                    p_le = (
-                        pc["local_end_index"].item()
-                        + current_end
-                        - pc["global_end_index"].item()
-                        - p_evict
-                    )
+                    p_le = p_local_end + current_end - p_global_end - p_evict
                     p_ls = p_le - num_new
                 else:
-                    p_le = (
-                        pc["local_end_index"].item() + current_end - pc["global_end_index"].item()
-                    )
+                    p_le = p_local_end + current_end - p_global_end
                     p_ls = p_le - num_new
                 p_win_start = max(0, p_le - self.max_attention_size)
                 if torch.is_grad_enabled():
@@ -439,8 +442,8 @@ class CausalWanSelfAttention(nn.Module):
                     pk_win = pc["k"][:, p_win_start:p_le]
                     pv_win = pc["v"][:, p_win_start:p_le]
                 x_prope = _attn(q_p, pk_win, pv_win)
-                pc["global_end_index"].fill_(current_end)
-                pc["local_end_index"].fill_(p_le)
+                pc["global_end_index"] = current_end
+                pc["local_end_index"] = p_le
 
         if sp_enabled:
             if is_tf:
@@ -532,6 +535,8 @@ class CausalWanAttentionBlock(nn.Module):
         viewmats=None,
         Ks=None,
         prope_kv_cache=None,
+        prope_geometry: PropeGeometry | None = None,
+        rotary_freqs: tuple[torch.Tensor, ...] | None = None,
     ):
         """
         Args:
@@ -550,6 +555,8 @@ class CausalWanAttentionBlock(nn.Module):
             viewmats (Tensor, optional): camera extrinsics for PRoPE.
             Ks (Tensor, optional): camera intrinsics for PRoPE.
             prope_kv_cache (dict, optional): PRoPE KV cache.
+            prope_geometry (PropeGeometry | None): prepared camera transforms.
+            rotary_freqs (tuple[Tensor, ...] | None): prepared global-token RoPE frequencies.
 
         Returns:
             Tensor: output tokens, shape ``[B, L, C]``.
@@ -571,6 +578,8 @@ class CausalWanAttentionBlock(nn.Module):
                 viewmats=viewmats,
                 Ks=Ks,
                 prope_kv_cache=prope_kv_cache,
+                prope_geometry=prope_geometry,
+                rotary_freqs=rotary_freqs,
             )
             x = x + y * e[2].squeeze(2)
             x = x + self.cross_attn(
@@ -595,6 +604,8 @@ class CausalWanAttentionBlock(nn.Module):
                 viewmats=viewmats,
                 Ks=Ks,
                 prope_kv_cache=prope_kv_cache,
+                prope_geometry=prope_geometry,
+                rotary_freqs=rotary_freqs,
             )
             x = x + (y.unflatten(1, (num_frames, frame_seqlen)) * e[2]).flatten(1, 2)
             x = x + self.cross_attn(

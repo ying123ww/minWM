@@ -5,7 +5,13 @@ import torch
 
 from minwm.modeling.common.embedding import sinusoidal_embedding
 
-__all__ = ["sinusoidal_embedding_1d", "rope_params", "rope_apply", "causal_rope_apply"]
+__all__ = [
+    "sinusoidal_embedding_1d",
+    "rope_params",
+    "rope_apply",
+    "prepare_causal_rope_freqs",
+    "causal_rope_apply",
+]
 
 
 def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
@@ -74,11 +80,46 @@ def rope_apply(x: torch.Tensor, grid_sizes: torch.Tensor, freqs: torch.Tensor) -
     return torch.stack(output).type_as(x)
 
 
+def prepare_causal_rope_freqs(
+    grid_sizes: torch.Tensor,
+    freqs: torch.Tensor,
+    head_dim: int,
+    start_frame: int = 0,
+) -> tuple[torch.Tensor, ...]:
+    """Expand 3-D rotary frequencies for one global-token autoregressive block.
+
+    Args:
+        grid_sizes (Tensor): per-sample ``(F, H, W)`` grids, shape ``[B, 3]``.
+        freqs (Tensor): precomputed complex frequencies, shape ``[max_len, D//2]``.
+        head_dim (int): attention head dimension ``D``.
+        start_frame (int): frame index offset for the first frame in the block.
+
+    Returns:
+        tuple[Tensor, ...]: per-sample frequencies ``[F * H * W, 1, D//2]``.
+            Reuse requires the same grid, frame offset, device and frequency table.
+    """
+    c = head_dim // 2
+    freqs = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
+    prepared = []
+    for f, h, w in grid_sizes.tolist():
+        freqs_i = torch.cat(
+            [
+                freqs[0][start_frame : start_frame + f].view(f, 1, 1, -1).expand(f, h, w, -1),
+                freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+                freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1),
+            ],
+            dim=-1,
+        ).reshape(f * h * w, 1, -1)
+        prepared.append(freqs_i)
+    return tuple(prepared)
+
+
 def causal_rope_apply(
     x: torch.Tensor,
     grid_sizes: torch.Tensor,
     freqs: torch.Tensor,
     start_frame: int = 0,
+    rotary_freqs: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
     """Apply 3-D RoPE with a frame offset for autoregressive / cached inference.
 
@@ -87,24 +128,19 @@ def causal_rope_apply(
         grid_sizes (Tensor): per-sample ``(F, H, W)`` grids, shape ``[B, 3]``.
         freqs (Tensor): precomputed complex frequencies, shape ``[max_len, D//2]``.
         start_frame (int): frame index offset for the first frame in ``x``.
+        rotary_freqs (tuple[Tensor, ...] | None): prepared frequencies for this
+            grid and offset, shared by Q/K and transformer layers.
 
     Returns:
         Tensor: RoPE-encoded features, same shape as ``x``.
     """
-    n, c = x.size(2), x.size(3) // 2
-    freqs = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
+    n = x.size(2)
+    if rotary_freqs is None:
+        rotary_freqs = prepare_causal_rope_freqs(grid_sizes, freqs, x.size(3), start_frame)
     output = []
-    for i, (f, h, w) in enumerate(grid_sizes.tolist()):
-        seq_len = f * h * w
+    for i, freqs_i in enumerate(rotary_freqs):
+        seq_len = freqs_i.shape[0]
         x_i = torch.view_as_complex(x[i, :seq_len].to(torch.float64).reshape(seq_len, n, -1, 2))
-        freqs_i = torch.cat(
-            [
-                freqs[0][start_frame : start_frame + f].view(f, 1, 1, -1).expand(f, h, w, -1),
-                freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
-                freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1),
-            ],
-            dim=-1,
-        ).reshape(seq_len, 1, -1)
         x_i = torch.view_as_real(x_i * freqs_i).flatten(2)
         x_i = torch.cat([x_i, x[i, seq_len:]])
         output.append(x_i)

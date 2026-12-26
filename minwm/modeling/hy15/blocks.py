@@ -22,7 +22,7 @@ import torch
 import torch.nn as nn
 from einops import rearrange
 
-from minwm.modeling.common.prope import prope_qkv
+from minwm.modeling.common.prope import PropeGeometry, prope_qkv
 from minwm.modeling.hy15.layers import (
     MLP,
     ModulateDiT,
@@ -335,6 +335,7 @@ class MMDoubleStreamBlock(nn.Module):
         Ks: torch.Tensor | None = None,
         kv_cache: dict | None = None,
         cache_vision: bool = False,
+        prope_geometry: PropeGeometry | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Autoregressive vision-only stream forward.
 
@@ -348,6 +349,7 @@ class MMDoubleStreamBlock(nn.Module):
             Ks (torch.Tensor, optional): camera intrinsics for ProPE.
             kv_cache (dict, optional): KV cache store.
             cache_vision (bool): whether to cache vision keys/values.
+            prope_geometry (PropeGeometry | None): prepared camera transforms.
 
         Returns:
             tuple[torch.Tensor, torch.Tensor]: ``(img, vision_kv)``.
@@ -370,6 +372,7 @@ class MMDoubleStreamBlock(nn.Module):
                 img_v.permute(0, 2, 1, 3),
                 viewmats=viewmats,
                 Ks=Ks,
+                prope_geometry=prope_geometry,
             )
             img_q_prope = img_q_prope.permute(0, 2, 1, 3)
             img_k_prope = img_k_prope.permute(0, 2, 1, 3)

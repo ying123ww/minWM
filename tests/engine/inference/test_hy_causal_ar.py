@@ -111,7 +111,7 @@ def _batch(num_frames=8):
 
 
 def test_ar_pipeline_no_cfg_call_structure():
-    """No-CFG rollout: one init/refresh per block, steps×blocks forwards, no neg cache."""
+    """No-CFG rollout refreshes only the blocks consumed by a later block."""
     adapter = _RecordingAdapter()
     pipe = ARGenerationLoop(
         generator=_StubGen(),
@@ -125,7 +125,7 @@ def test_ar_pipeline_no_cfg_call_structure():
     num_blocks = 8 // 4
     assert adapter.init_calls == 1  # single cache
     assert adapter.forward_calls == 4 * num_blocks
-    assert adapter.refresh_calls == num_blocks
+    assert adapter.refresh_calls == num_blocks - 1
     assert out["latents"].shape == (1, 8, 8, 2, 2)
     assert torch.isfinite(out["latents"]).all()
 
@@ -145,4 +145,4 @@ def test_ar_pipeline_cfg_doubles_caches_and_forwards():
     num_blocks = 8 // 4
     assert adapter.init_calls == 2  # pos + neg
     assert adapter.forward_calls == 2 * 4 * num_blocks  # cond + uncond
-    assert adapter.refresh_calls == 2 * num_blocks
+    assert adapter.refresh_calls == 2 * (num_blocks - 1)

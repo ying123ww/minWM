@@ -27,6 +27,7 @@ from diffusers.models import ModelMixin
 from einops import rearrange, repeat
 
 from minwm.distributed import get_parallel_state, sequence_model_parallel_all_gather
+from minwm.modeling.common.prope import prepare_prope_geometry
 from minwm.modeling.hy15.layers import (
     FinalLayer,
     MLPEmbedder,
@@ -565,6 +566,8 @@ class ARHunyuanVideo_1_5_DiffusionTransformer(ModelMixin, ConfigMixin):
         rope_temporal_size=4,
         start_rope_start_idx=0,
         action: torch.Tensor | None = None,
+        prope_geometry_cache: dict | None = None,
+        rotary_cache: dict | None = None,
     ) -> torch.Tensor | dict[str, torch.Tensor]:
         """Run the vision stream against cached text K/V (autoregressive decode).
 
@@ -584,6 +587,12 @@ class ARHunyuanVideo_1_5_DiffusionTransformer(ModelMixin, ConfigMixin):
             rope_temporal_size (int): temporal extent for the rotary table.
             start_rope_start_idx (int): starting latent index for the rotary slice.
             action (torch.Tensor, optional): discrete-action conditioning.
+            prope_geometry_cache (dict, optional): inference-only geometry storage for
+                one block with fixed cameras, token layout and parallel configuration.
+                The caller must discard it before any of those inputs change.
+            rotary_cache (dict, optional): inference-only storage for one block's
+                fixed rotary offset, grid and parallel configuration. Discard it
+                between blocks. Explicit ``freqs_cos``/``freqs_sin`` bypass this cache.
 
         Returns:
             tuple or list[dict]: ``(img, None)`` decode output, or a KV cache when
@@ -613,7 +622,16 @@ class ARHunyuanVideo_1_5_DiffusionTransformer(ModelMixin, ConfigMixin):
         )
         self.attn_param["thw"] = [tt, th, tw]
         rope_temporal_size = rope_temporal_size // self.patch_size[0]
-        if freqs_cos is None and freqs_sin is None:
+        reuse_rotary = (
+            not torch.is_grad_enabled()
+            and rotary_cache is not None
+            and freqs_cos is None
+            and freqs_sin is None
+        )
+        prepared_rotary = rotary_cache.get("hy_rotary") if reuse_rotary else None
+        if prepared_rotary is not None:
+            freqs_cos, freqs_sin = prepared_rotary
+        elif freqs_cos is None and freqs_sin is None:
             freqs_cos, freqs_sin = self.get_rotary_pos_embed((rope_temporal_size, th, tw))
             per_latent_size = th * tw
             start_index = start_rope_start_idx * per_latent_size
@@ -629,7 +647,15 @@ class ARHunyuanVideo_1_5_DiffusionTransformer(ModelMixin, ConfigMixin):
             vec = vec + self.action_in(action.reshape(-1))
         vec = repeat(vec, "(B T) C->B (T H W) C", B=img.shape[0], H=th, W=tw)
 
-        if viewmats is not None:
+        reuse_geometry = (
+            not torch.is_grad_enabled() and self.config.use_prope and viewmats is not None
+        )
+        prepared = (
+            prope_geometry_cache.get("prepared")
+            if reuse_geometry and prope_geometry_cache is not None
+            else None
+        )
+        if viewmats is not None and prepared is None:
             viewmats = repeat(viewmats, "B T M N->B (T H W) M N", H=th, W=tw)
             Ks = repeat(Ks, "B T M N->B (T H W) M N", H=th, W=tw)
 
@@ -644,18 +670,31 @@ class ARHunyuanVideo_1_5_DiffusionTransformer(ModelMixin, ConfigMixin):
                     sp_size - 1
                 ), f"Too short context length for SP {sp_size}"
             img = torch.chunk(img, sp_size, dim=1)[sp_rank]
-            freqs_cos = torch.chunk(freqs_cos, sp_size, dim=0)[sp_rank]
-            freqs_sin = torch.chunk(freqs_sin, sp_size, dim=0)[sp_rank]
+            if prepared_rotary is None:
+                freqs_cos = torch.chunk(freqs_cos, sp_size, dim=0)[sp_rank]
+                freqs_sin = torch.chunk(freqs_sin, sp_size, dim=0)[sp_rank]
 
             vec = torch.chunk(vec, sp_size, dim=1)[sp_rank]
             vec = rearrange(vec, "B S C->(B S) C")
-            if viewmats is not None:
+            if viewmats is not None and prepared is None:
                 viewmats = torch.chunk(viewmats, sp_size, dim=1)[sp_rank]
                 Ks = torch.chunk(Ks, sp_size, dim=1)[sp_rank]
         else:
             vec = rearrange(vec, "B S C->(B S) C")
 
+        if reuse_rotary and prepared_rotary is None:
+            freqs_cos = freqs_cos.to(img.device)
+            freqs_sin = freqs_sin.to(img.device)
+            rotary_cache["hy_rotary"] = (freqs_cos, freqs_sin)
         freqs_cis = (freqs_cos, freqs_sin) if freqs_cos is not None else None
+
+        prope_geometry = None
+        if prepared is not None:
+            viewmats, Ks, prope_geometry = prepared
+        elif reuse_geometry:
+            prope_geometry = prepare_prope_geometry(viewmats=viewmats, Ks=Ks)
+            if prope_geometry_cache is not None:
+                prope_geometry_cache["prepared"] = (viewmats, Ks, prope_geometry)
 
         for index, block in enumerate(self.double_blocks):
             self.attn_param["layer-name"] = f"double_block_{index + 1}"
@@ -671,6 +710,7 @@ class ARHunyuanVideo_1_5_DiffusionTransformer(ModelMixin, ConfigMixin):
                 block_idx=index,
                 viewmats=viewmats,
                 Ks=Ks,
+                prope_geometry=prope_geometry,
                 kv_cache=kv_cache,
                 cache_vision=cache_vision,
             )

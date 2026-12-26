@@ -43,7 +43,7 @@ def flash_attention(
     dtype: torch.dtype = torch.bfloat16,
     version=None,
 ) -> torch.Tensor:
-    """Varlen flash attention (FA3 → FA2 → error).
+    """Flash attention with dense and variable-length dispatch (FA3 → FA2 → error).
 
     Args:
         q (Tensor): queries, shape ``[B, Lq, Nq, C]``.
@@ -72,6 +72,48 @@ def flash_attention(
     def half(x):
         return x if x.dtype in half_dtypes else x.to(dtype)
 
+    if version is not None and version == 3 and not FLASH_ATTN_3_AVAILABLE:
+        warnings.warn("Flash attention 3 is not available, using flash attention 2 instead.")
+
+    use_fa3 = (version is None or version == 3) and FLASH_ATTN_3_AVAILABLE
+    # The existing FA3 varlen path omits dropout/window options. Keep its
+    # non-default calls unchanged instead of expanding their semantics here.
+    if (
+        q_lens is None
+        and k_lens is None
+        and (not use_fa3 or (dropout_p == 0.0 and window_size == (-1, -1)))
+    ):
+        # Fixed lengths need neither device length tensors nor flattened KV copies.
+        v = half(v)
+        q, k = half(q).to(v.dtype), half(k).to(v.dtype)
+        if q_scale is not None:
+            q = q * q_scale
+        if use_fa3:
+            x = flash_attn_interface.flash_attn_func(
+                q=q,
+                k=k,
+                v=v,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                deterministic=deterministic,
+            )
+            # FA3 releases differ in whether the default result also contains LSE.
+            if isinstance(x, tuple):
+                x = x[0]
+        else:
+            assert FLASH_ATTN_2_AVAILABLE
+            x = flash_attn.flash_attn_func(
+                q=q,
+                k=k,
+                v=v,
+                dropout_p=dropout_p,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                deterministic=deterministic,
+            )
+        return x.type(out_dtype)
+
     if q_lens is None:
         q = half(q.flatten(0, 1))
         q_lens = torch.tensor([lq] * b, dtype=torch.int32).to(q.device, non_blocking=True)
@@ -92,9 +134,6 @@ def flash_attention(
     if q_scale is not None:
         q = q * q_scale
 
-    if version is not None and version == 3 and not FLASH_ATTN_3_AVAILABLE:
-        warnings.warn("Flash attention 3 is not available, using flash attention 2 instead.")
-
     cu_q = (
         torch.cat([q_lens.new_zeros([1]), q_lens])
         .cumsum(0, dtype=torch.int32)
@@ -106,7 +145,7 @@ def flash_attention(
         .to(k.device, non_blocking=True)
     )
 
-    if (version is None or version == 3) and FLASH_ATTN_3_AVAILABLE:
+    if use_fa3:
         x = flash_attn_interface.flash_attn_varlen_func(
             q=q,
             k=k,
